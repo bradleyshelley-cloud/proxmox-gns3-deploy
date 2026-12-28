@@ -14,18 +14,17 @@
 # its download/extract directory (set KEEP_ON_FAILURE=1 to keep the files).
 #
 # Network: the wizard asks for DHCP or a static IPv4 address. A static address
-# is written to the VM's netplan over SSH after the first boot; if the VM is
-# not reachable the script falls back to printing the console instructions.
+# is written into the OS disk BEFORE first boot (netplan file
+# 90_gns3vm_static_netcfg.yaml, the same file the GNS3 VM's own Network menu
+# edits), so the VM boots onto the address without needing DHCP at all.
 #
 # Requirements: Proxmox VE 7/8, curl, sha256sum, python3, unzip (or xz-utils),
-# sshpass (for the static-IP option), and an online, image-capable storage pool.
+# and an online, image-capable storage pool.
 #
 set -euo pipefail
 
 WORKDIR="${WORKDIR:-/var/tmp/gns3-deploy}"
 KEEP_ON_FAILURE="${KEEP_ON_FAILURE:-0}"
-VM_USER="${VM_USER:-gns3}"        # GNS3 VM login (default gns3/gns3)
-VM_PASS="${VM_PASS:-gns3}"
 
 ### ------------------------------- HELPERS --------------------------------
 
@@ -148,6 +147,105 @@ manual_entry() {
     done
 }
 
+# configure_static_netplan <qcow2>
+# Writes /etc/netplan/90_gns3vm_static_netcfg.yaml into the OS image before
+# it is imported, so the VM boots straight onto the static address and never
+# needs DHCP. The filename is the one the GNS3 VM's own Network menu edits
+# and it sorts after 80_gns3vm_default_netcfg.yaml (which sets dhcp4: yes for
+# eth0), so it overrides the default DHCP configuration.
+configure_static_netplan() {
+    local img=$1
+    local mnt="$WORKDIR/mnt" nbd="" i dev mounted="" ver="" major=22 vg lv rc=1
+    local -a candidates
+
+    modprobe nbd max_part=16 2>/dev/null || {
+        warn "Kernel module 'nbd' is not available on this host (modprobe nbd failed)."
+        return 1
+    }
+
+    for i in $(seq 0 15); do
+        [[ -b /dev/nbd$i ]] || continue
+        if [[ ! -s /sys/block/nbd$i/pid ]]; then nbd=/dev/nbd$i; break; fi
+    done
+    [[ -n $nbd ]] || { warn "No free /dev/nbdX device found."; return 1; }
+
+    if ! qemu-nbd --connect="$nbd" --format=qcow2 "$img"; then
+        warn "qemu-nbd could not attach $(basename "$img")."
+        return 1
+    fi
+
+    # make the kernel read the image's partition table
+    partprobe "$nbd" >/dev/null 2>&1 || partx -a "$nbd" >/dev/null 2>&1 || true
+    sleep 1
+
+    candidates=()
+    while read -r dev; do
+        [[ -n $dev && $dev != "$nbd" ]] && candidates+=("$dev")
+    done < <(lsblk -lnpo NAME "$nbd" 2>/dev/null || true)
+    candidates+=("$nbd")
+
+    mkdir -p "$mnt"
+    for dev in "${candidates[@]}"; do
+        [[ -b $dev ]] || continue
+        if mount "$dev" "$mnt" 2>/dev/null; then
+            if [[ -d "$mnt/etc/netplan" ]]; then mounted=$dev; break; fi
+            umount "$mnt" 2>/dev/null || true
+        fi
+    done
+
+    # Ubuntu installs commonly keep the root filesystem on an LVM volume
+    if [[ -z $mounted ]] && command -v pvs >/dev/null 2>&1; then
+        while read -r vg; do
+            [[ -n $vg ]] || continue
+            vgchange -ay "$vg" >/dev/null 2>&1 || true
+            while read -r lv; do
+                [[ -n $lv && -b $lv ]] || continue
+                if mount "$lv" "$mnt" 2>/dev/null; then
+                    if [[ -d "$mnt/etc/netplan" ]]; then mounted=$lv; break 2; fi
+                    umount "$mnt" 2>/dev/null || true
+                fi
+            done < <(lvs --noheadings -o lv_path "$vg" 2>/dev/null | awk '{ print $1 }')
+        done < <(pvs --noheadings -o pv_name,vg_name 2>/dev/null \
+                 | awk -v p="$nbd" 'index($1, p) == 1 { print $2 }' | sort -u)
+    fi
+
+    if [[ -z $mounted ]]; then
+        warn "No filesystem containing /etc/netplan was found inside $(basename "$img")."
+        qemu-nbd --disconnect "$nbd" >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    ver=$(awk -F= '/^VERSION_ID=/ { gsub(/"/, "", $2); print $2 }' "$mnt/etc/os-release" 2>/dev/null || true)
+    [[ -n $ver ]] && major=${ver%%.*}
+
+    local yml="$mnt/etc/netplan/90_gns3vm_static_netcfg.yaml"
+    {
+        printf '# Written by proxmox-gns3-deploy.sh before first boot\n'
+        printf 'network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    eth0:\n'
+        printf '      dhcp4: no\n      addresses: [%s]\n' "$STATIC_IP"
+        if (( major >= 22 )); then
+            printf '      routes:\n        - to: default\n          via: %s\n' "$GATEWAY"
+        else
+            printf '      gateway4: %s\n' "$GATEWAY"
+        fi
+        if [[ -n $DNS_SERVERS ]]; then
+            printf '      nameservers:\n        addresses: [%s]\n' "$DNS_SERVERS"
+        fi
+    } > "$yml"
+    chown 0:0 "$yml" 2>/dev/null || true
+    chmod 600 "$yml"
+
+    sync
+    if umount "$mnt"; then
+        log "Static netplan written into $(basename "$mounted")"
+        rc=0
+    else
+        warn "Could not unmount $mnt cleanly."
+    fi
+    qemu-nbd --disconnect "$nbd" >/dev/null 2>&1 || true
+    return $rc
+}
+
 ### ------------------------------ PREFLIGHT -------------------------------
 
 [[ $EUID -eq 0 ]] || die "Run this as root on the Proxmox VE host."
@@ -263,7 +361,7 @@ done
 CHOOSE_DEFAULT=1
 choose "IP configuration for the GNS3 VM management NIC" \
     "DHCP (address assigned by your network)" \
-    "Static IPv4 (written to the VM's netplan after first boot)"
+    "Static IPv4 (written into the OS disk before first boot - no DHCP needed)"
 if [[ $REPLY == Static* ]]; then
     NET_MODE=static
     while true; do
@@ -389,7 +487,7 @@ disk2_desc="as shipped"
 (( DISK2_SIZE > 0 )) && disk2_desc="${DISK2_SIZE} GiB"
 
 if [[ $NET_MODE == static ]]; then
-    net_desc="Static ${STATIC_IP} via ${GATEWAY}"
+    net_desc="Static ${STATIC_IP} via ${GATEWAY} (written into the OS disk)"
     [[ -n $DNS_SERVERS ]] && net_desc+=" (DNS ${DNS_SERVERS})"
 else
     net_desc="DHCP"
@@ -507,6 +605,15 @@ disk2=${QCOWS[1]}
 log "OS disk:   $(basename "$disk1")"
 log "Data disk: $(basename "$disk2")"
 
+### --------------------- STATIC IP: PATCH THE OS IMAGE ---------------------
+
+if [[ $NET_MODE == static ]]; then
+    ensure_cmd qemu-nbd qemu-utils
+    log "Writing the static netplan configuration into $(basename "$disk1")"
+    configure_static_netplan "$disk1" \
+        || die "Could not write the static netplan configuration into the image."
+fi
+
 ### ------------------------------- CREATE VM --------------------------------
 
 net0="virtio,bridge=${BRIDGE}"
@@ -582,125 +689,6 @@ log "Starting VM $VMID"
 qm start "$VMID"
 
 mac=$(qm config "$VMID" | awk -F'[=,]' '/^net0:/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/) print $i }')
-
-### ---------------------- STATIC IP (AFTER FIRST BOOT) ---------------------
-
-if [[ $NET_MODE == static ]]; then
-    ensure_cmd sshpass sshpass
-
-    vm_ssh() {  # $1 = address, rest = remote command
-        local addr=$1; shift
-        sshpass -p "$VM_PASS" ssh \
-            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=5 -o LogLevel=ERROR \
-            "${VM_USER}@${addr}" "$@"
-    }
-
-    guest_ip() {
-        local out=""
-        out=$(qm guest cmd "$VMID" network-get-interfaces 2>/dev/null | python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for n in data:
-    for a in n.get("ip-addresses", []):
-        ip = a.get("ip-address", "")
-        if a.get("ip-address-type") == "ipv4" and not ip.startswith("127."):
-            print(ip); sys.exit(0)
-' 2>/dev/null || true)
-        if [[ -z $out && -n ${mac:-} ]]; then
-            out=$(ip -4 neigh show 2>/dev/null \
-                | awk -v m="$mac" 'index(tolower($0), tolower(m)) { print $1; exit }' || true)
-        fi
-        printf '%s' "${out:-}"
-    }
-
-    log "Waiting for the GNS3 VM to report an address (needed to apply the static config)..."
-    boot_ip=""
-    for _ in $(seq 1 40); do
-        boot_ip=$(guest_ip)
-        [[ -n $boot_ip ]] && break
-        sleep 3
-    done
-
-    applied=0
-    if [[ -z $boot_ip ]]; then
-        warn "The VM did not report an address within ~2 minutes (no DHCP on this network?)."
-    else
-        log "VM is reachable at $boot_ip - waiting for SSH"
-        ssh_ok=0
-        for _ in $(seq 1 20); do
-            if vm_ssh "$boot_ip" true >/dev/null 2>&1; then ssh_ok=1; break; fi
-            sleep 3
-        done
-
-        if (( ssh_ok == 0 )); then
-            warn "SSH to $boot_ip did not come up - the static address was not applied."
-        else
-            iface=$(vm_ssh "$boot_ip" "ip -o -4 route show default | awk '{print \$5}'" 2>/dev/null | head -n1)
-            [[ -n $iface ]] || iface=eth0
-            log "Configuring ${iface} inside the VM: ${STATIC_IP} via ${GATEWAY}"
-
-            write_netplan() {   # $1 = file, $2 = routes|gateway4
-                local out=$1 mode=$2 dns_block=""
-                if [[ -n $DNS_SERVERS ]]; then
-                    dns_block="      nameservers:
-        addresses: [${DNS_SERVERS}]
-"
-                fi
-                {
-                    printf 'network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    %s:\n' "$iface"
-                    printf '      dhcp4: false\n      addresses: [%s]\n' "$STATIC_IP"
-                    if [[ $mode == routes ]]; then
-                        printf '      routes:\n        - to: default\n          via: %s\n' "$GATEWAY"
-                    else
-                        printf '      gateway4: %s\n' "$GATEWAY"
-                    fi
-                    printf '%s' "$dns_block"
-                } > "$out"
-            }
-
-            for variant in routes gateway4; do
-                write_netplan "$WORKDIR/99-gns3-proxmox-static.yaml" "$variant"
-                sshpass -p "$VM_PASS" scp -q \
-                    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    "$WORKDIR/99-gns3-proxmox-static.yaml" \
-                    "${VM_USER}@${boot_ip}:/tmp/99-gns3-proxmox-static.yaml" 2>/dev/null || true
-
-                if vm_ssh "$boot_ip" "sudo -n true" >/dev/null 2>&1; then
-                    run="sudo -n"
-                else
-                    run="echo '$VM_PASS' | sudo -S"
-                fi
-
-                if vm_ssh "$boot_ip" "$run install -m 600 /tmp/99-gns3-proxmox-static.yaml /etc/netplan/99-gns3-proxmox-static.yaml && $run netplan apply" >/dev/null 2>&1; then
-                    applied=1
-                    break
-                fi
-                warn "netplan ($variant syntax) failed - retrying with the other syntax."
-            done
-
-            if (( applied == 1 )); then
-                sleep 5
-                if vm_ssh "$STATIC_IP" true >/dev/null 2>&1; then
-                    log "Static address applied - VM answers on ${STATIC_IP}"
-                else
-                    warn "netplan was applied but ${STATIC_IP} does not answer yet."
-                    warn "Check from the Proxmox console: ip addr show ${iface}"
-                fi
-            else
-                warn "Could not apply the static configuration over SSH."
-            fi
-        fi
-    fi
-
-    if (( applied == 0 )); then
-        warn "Set the address from the GNS3 VM console: option 'Network', or edit"
-        warn "  /etc/netplan/99-gns3-proxmox-static.yaml  as gns3/gns3 and run 'sudo netplan apply'."
-    fi
-fi
 
 ### ---------------------------------- DONE ----------------------------------
 
