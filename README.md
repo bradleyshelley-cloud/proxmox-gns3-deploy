@@ -4,9 +4,10 @@ Interactive installer that deploys the official GNS3 VM (KVM image) onto Proxmox
 one pass.
 
 `deploy-gns3-proxmox.sh` asks you every setting up front — VM ID, name, storage pool,
-bridge, VLAN, CPU, RAM, data-disk size and GNS3 release — validates each answer before
-moving on, shows a summary, and only then downloads the image, imports its two qcow2
-disks into a new Proxmox VM (`scsi0` = OS, `scsi1` = data) and boots it.
+bridge, VLAN, IP configuration, CPU, RAM, data-disk size and GNS3 release — validates
+each answer before moving on, shows a summary, and only then downloads the image,
+imports its two qcow2 disks into a new Proxmox VM (`scsi0` = OS, `scsi1` = data) and
+boots it.
 
 **If anything fails after you confirm, the script rolls itself back**: the VM it created
 is destroyed (including its disks) and the download/extract directory
@@ -18,6 +19,7 @@ files for inspection.
 - Proxmox VE 7 or 8, run as root on the PVE host, from an interactive terminal
   (`ssh -t root@host` if you are remote)
 - `curl`, `sha256sum`, `python3` (plus `unzip`, or `xz-utils` for 3.1+ `.tar.xz` archives)
+- `sshpass` for the static-IP option (installed automatically if missing)
 - At least one online storage pool with content type `images`
 - Nested virtualization enabled if GNS3 nodes will themselves be QEMU/KVM VMs
   (see [Nested Virtualization](https://pve.proxmox.com/wiki/Nested_Virtualization))
@@ -41,6 +43,7 @@ same question is asked again:
 | Storage pool | picked from online pools with `images` content | first |
 | Bridge | picked from bridges on this host | first |
 | VLAN tag | 1–4094, or blank for untagged | blank |
+| IP configuration | DHCP or static IPv4 (`a.b.c.d/prefix`, gateway, optional DNS — all validated) | DHCP |
 | CPU cores | 1 … host cores | 4 |
 | RAM (MiB) | 512 … host RAM | 8192 |
 | Data disk (scsi1) | whole number of GiB; `0` keeps shipped size | 0 |
@@ -48,6 +51,31 @@ same question is asked again:
 
 After the last answer a summary is printed and you must confirm (`y`) before anything is
 created. Answering anything else cancels with nothing changed.
+
+## Network configuration
+
+**DHCP (default)** — nothing is written into the guest; the GNS3 VM picks up an address
+from your network and shows it on its console.
+
+**Static IPv4** — after the VM first boots, the script applies the address inside the
+guest:
+
+1. Waits up to ~2 minutes for the VM's temporary (DHCP) address — from the QEMU guest
+   agent if available, otherwise the host ARP/neighbour table for the VM's MAC.
+2. Opens an SSH session to the GNS3 VM (`gns3`/`gns3` by default, override with
+   `VM_USER` / `VM_PASS`).
+3. Writes `/etc/netplan/99-gns3-proxmox-static.yaml` (DHCP disabled, the address/prefix,
+   default route and any DNS servers) and runs `netplan apply`.
+4. Verifies the VM answers on the new address and reports the result.
+
+This step needs the VM to be reachable over SSH on its temporary address at least once,
+which means the bridge/VLAN must have a working DHCP server. **If there is no DHCP at
+all**, the script cannot get in over SSH — it says so and you finish the job from the
+Proxmox console (the GNS3 VM menu has a Network option; or edit the netplan file as
+`gns3` and run `sudo netplan apply`).
+
+Tries the modern `routes:` netplan syntax first and falls back to `gateway4:` for older
+netplan releases.
 
 ## Rollback on failure
 
@@ -70,8 +98,9 @@ KEEP_ON_FAILURE=1 bash deploy-gns3-proxmox.sh
 Every prompt has a default that can still be preset through the environment, e.g.:
 
 ```bash
-VMID=2025 STORAGE=local-zfs CORES=8 MEMORY=16384 \
-  BRIDGE=vmbr0 VLAN=102 DISK2_SIZE=200 bash deploy-gns3-proxmox.sh
+VMID=2025 STORAGE=local-zfs CORES=8 MEMORY=16384 BRIDGE=vmbr0 VLAN=102 \
+  STATIC_IP=10.0.0.50/24 GATEWAY=10.0.0.1 DNS_SERVERS=10.0.0.2 DISK2_SIZE=200 \
+  bash deploy-gns3-proxmox.sh
 ```
 
 Those values are only offered as defaults — the prompts still appear and you can accept
@@ -102,6 +131,7 @@ the filesystem inside the guest.
 4. `qm create` with `virtio-scsi-single`, `--cpu host`, `--ostype l26`, `--onboot 1`
 5. Imports both disks to `scsi0` / `scsi1` (falls back to the old `unusedN` import on older `qm`)
 6. `qm disk rescan`, resize only if the target size is larger, boot order `scsi0`, `qm start`
+7. For static IPv4: waits for the VM, writes the netplan file over SSH, runs `netplan apply`, verifies
 
 ## Notes
 
