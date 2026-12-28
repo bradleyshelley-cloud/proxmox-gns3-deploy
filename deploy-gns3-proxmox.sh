@@ -450,7 +450,8 @@ import_disk() {
         [[ -n $unused ]] || { echo "$out" >&2; die "Could not detect imported disk for $file"; }
         vol=$(qm config "$VMID" | awk -F': ' -v k="$unused" '$1 == k { print $2 }')
         qm set "$VMID" "--${target}" "$vol"
-        qm set "$VMID" --delete "$unused"
+        # Moving the volume onto a bus can consume the unusedN entry itself.
+        qm set "$VMID" --delete "$unused" >/dev/null 2>&1 || true
     fi
 }
 
@@ -462,9 +463,28 @@ import_disk "$disk2" scsi1
 
 qm disk rescan --vmid "$VMID" >/dev/null 2>&1 || true
 
+# Grow scsi1 to DISK2_SIZE GiB, but only when the shipped disk is smaller:
+# qm refuses to shrink, and the GNS3 data disk already has a large virtual size.
+disk2_gib() {
+    local vol path bytes
+    vol=$(qm config "$VMID" | awk -F': ' '$1 == "scsi1" { print $2 }' | cut -d, -f1)
+    path=$(pvesm path "$vol" 2>/dev/null) || return 1
+    bytes=$(qemu-img info --output=json "$path" 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])' 2>/dev/null) || return 1
+    printf '%s' "$(( bytes / 1024 / 1024 / 1024 ))"
+}
+
 if (( DISK2_SIZE > 0 )); then
-    log "Growing scsi1 to ${DISK2_SIZE} GiB"
-    qm disk resize "$VMID" scsi1 "${DISK2_SIZE}G"
+    current_gib=$(disk2_gib || true)
+    if [[ -z ${current_gib:-} ]]; then
+        warn "Could not determine the current size of scsi1 - not resizing."
+    elif (( DISK2_SIZE > current_gib )); then
+        log "Growing scsi1 from ${current_gib} GiB to ${DISK2_SIZE} GiB"
+        qm disk resize "$VMID" scsi1 "${DISK2_SIZE}G" \
+            || warn "Resize failed - scsi1 stays at ${current_gib} GiB."
+    else
+        log "scsi1 is already ${current_gib} GiB (>= ${DISK2_SIZE} GiB) - no resize needed"
+    fi
 fi
 
 qm set "$VMID" --boot order=scsi0
