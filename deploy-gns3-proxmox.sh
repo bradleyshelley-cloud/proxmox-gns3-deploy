@@ -71,9 +71,33 @@ index_of() {
     local needle=$1; shift
     local arr=("$@") i
     for i in "${!arr[@]}"; do
-        if [[ ${arr[$i]} == "$needle" ]]; then printf '%s' "$((i + 1))"; return 0; fi
+        if [[ ${arr[$i]} == "$needle" ]]; then printf '%s' "$((i + 1))" || true; return 0; fi
     done
     printf '1'
+}
+
+# manual_entry -> asks for a GNS3 release tag or a direct image URL
+# sets GNS3_LABEL, GNS3_VERSION, GNS3_VM_URL, sha_url
+manual_entry() {
+    local ans
+    while true; do
+        ask "GNS3 release tag (e.g. 3.0.5) or full image URL, blank = newest" ""
+        ans=$REPLY
+        if [[ -z $ans ]]; then
+            GNS3_LABEL="newest stable release"; GNS3_VERSION=""; GNS3_VM_URL=""; sha_url=""
+            return 0
+        fi
+        if [[ $ans =~ ^https?:// ]]; then
+            GNS3_LABEL="custom URL"; GNS3_VM_URL=$ans; GNS3_VERSION=""; sha_url=""
+            return 0
+        fi
+        ans=${ans#v}
+        if curl -fsSL "https://api.github.com/repos/GNS3/gns3-gui/releases/tags/v${ans}" >/dev/null 2>&1; then
+            GNS3_LABEL="v${ans}"; GNS3_VERSION=$ans; GNS3_VM_URL=""; sha_url=""
+            return 0
+        fi
+        warn "Release v${ans} not found on GitHub."
+    done
 }
 
 ### ------------------------------ PREFLIGHT -------------------------------
@@ -249,38 +273,26 @@ if [[ ${#REL_TAGS[@]} -gt 0 ]]; then
         opts+=("$t"); n=$((n + 1))
         if (( n >= 8 )); then break; fi
     done
+    opts+=("Other (enter a tag or a full image URL)")
     CHOOSE_DEFAULT=1
     choose "GNS3 release (KVM image)" "${opts[@]}"
     sel=$REPLY
-    for i in "${!REL_TAGS[@]}"; do
-        if [[ ${REL_TAGS[$i]} == "$sel" ]]; then
-            GNS3_LABEL=$sel
-            GNS3_VM_URL=${REL_URLS[$i]}
-            sha_url=${REL_SHAS[$i]}
-            GNS3_VERSION=${sel#v}
-            break
-        fi
-    done
+    if [[ $sel == "Other"* ]]; then
+        manual_entry
+    else
+        for i in "${!REL_TAGS[@]}"; do
+            if [[ ${REL_TAGS[$i]} == "$sel" ]]; then
+                GNS3_LABEL=$sel
+                GNS3_VM_URL=${REL_URLS[$i]}
+                sha_url=${REL_SHAS[$i]}
+                GNS3_VERSION=${sel#v}
+                break
+            fi
+        done
+    fi
 else
     warn "Could not list releases from GitHub - enter one manually."
-    while true; do
-        ask "GNS3 release tag (e.g. 3.0.5) or full image URL, blank = newest" ""
-        ans=$REPLY
-        if [[ -z $ans ]]; then
-            GNS3_LABEL="newest stable release"; GNS3_VM_URL=""; GNS3_VERSION=""
-            break
-        fi
-        if [[ $ans =~ ^https?:// ]]; then
-            GNS3_LABEL="custom URL"; GNS3_VM_URL=$ans; GNS3_VERSION=""
-            break
-        fi
-        ans=${ans#v}
-        if curl -fsSL "https://api.github.com/repos/GNS3/gns3-gui/releases/tags/v${ans}" >/dev/null 2>&1; then
-            GNS3_LABEL="v${ans}"; GNS3_VERSION=$ans; GNS3_VM_URL=""
-            break
-        fi
-        warn "Release v${ans} not found on GitHub."
-    done
+    manual_entry
 fi
 
 ### ------------------------------- SUMMARY ---------------------------------
@@ -357,7 +369,7 @@ if [[ -n ${sha_url:-} ]]; then
         warn "No .sha256 file available for this asset - skipping verification."
     fi
 else
-    warn "No checksum URL known (custom image URL) - skipping verification."
+    warn "No checksum URL known - skipping verification."
 fi
 
 ### -------------------------------- EXTRACT ---------------------------------
@@ -373,24 +385,38 @@ ensure_cmd() {
 case $archive in
     *.zip)
         ensure_cmd unzip unzip
-        log "Extracting zip archive"
-        unzip -oq "$archive" -d "$WORKDIR/gns3-vm"
         ;;
     *.tar.xz)
         ensure_cmd xz xz-utils
-        log "Extracting tar.xz archive"
-        mkdir -p "$WORKDIR/gns3-vm"
-        tar -xJf "$archive" -C "$WORKDIR/gns3-vm"
         ;;
     *)
         die "Unrecognised archive type: $archive (expected .zip or .tar.xz)"
         ;;
 esac
 
-disk1=$(find "$WORKDIR/gns3-vm" -type f -iname '*disk001*.qcow2' | head -n1)
-disk2=$(find "$WORKDIR/gns3-vm" -type f -iname '*disk002*.qcow2' | head -n1)
-[[ -n $disk1 ]] || die "disk001 qcow2 not found inside the archive."
-[[ -n $disk2 ]] || die "disk002 qcow2 not found inside the archive."
+extract_dir="$WORKDIR/gns3-vm"
+# If a previous run already unpacked this archive, reuse it.
+if [[ -z $(find "$extract_dir" -type f -iname '*.qcow2' 2>/dev/null | head -n1) ]]; then
+    log "Extracting $(basename "$archive")"
+    mkdir -p "$extract_dir"
+    case $archive in
+        *.zip)    unzip -oq "$archive" -d "$extract_dir" ;;
+        *.tar.xz) tar -xJf "$archive" -C "$extract_dir" ;;
+    esac
+fi
+
+# The KVM images are the two qcow2 disks; their names differ between releases
+# ("GNS3 VM-disk001.qcow2" in the .zip archives, "gns3vm-disk1.qcow2" in the
+# .tar.xz archives), so sort all qcow2 files and take the first two.
+mapfile -t QCOWS < <(find "$extract_dir" -type f -iname '*.qcow2' | sort -V)
+if (( ${#QCOWS[@]} < 2 )); then
+    warn "Expected two .qcow2 disks in $extract_dir, found ${#QCOWS[@]}."
+    warn "Files found:"
+    find "$extract_dir" -maxdepth 3 -type f -printf '  %p\n' >&2 2>/dev/null || true
+    die "Cannot continue without the two disk images."
+fi
+disk1=${QCOWS[0]}
+disk2=${QCOWS[1]}
 log "OS disk:   $(basename "$disk1")"
 log "Data disk: $(basename "$disk2")"
 
