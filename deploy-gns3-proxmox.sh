@@ -9,18 +9,52 @@
 #     bash deploy-gns3-proxmox.sh
 #
 # Every question is validated before the script moves on, and nothing is
-# changed until the summary at the end is confirmed.
+# changed until the summary at the end is confirmed. If anything fails after
+# that point, the script rolls back: it destroys the VM it created and removes
+# its download/extract directory (set KEEP_ON_FAILURE=1 to keep the files).
 #
 # Requirements: Proxmox VE 7/8, curl, sha256sum, python3, unzip (or xz-utils),
 # and at least one online, image-capable storage pool.
 #
 set -euo pipefail
 
+WORKDIR="${WORKDIR:-/var/tmp/gns3-deploy}"
+KEEP_ON_FAILURE="${KEEP_ON_FAILURE:-0}"
+
 ### ------------------------------- HELPERS --------------------------------
 
 log()  { printf '\033[1;34m[gns3]\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m[gns3]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[gns3]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Roll back whatever this run created if it exits non-zero. On success the
+# download/extract directory is simply removed.
+cleanup() {
+    local rc=$?
+    set +e
+    if (( rc == 0 )); then
+        rm -rf "$WORKDIR"
+        return
+    fi
+    warn "Failure (exit $rc) - rolling back."
+    if [[ -n ${VMID:-} ]] && qm config "$VMID" >/dev/null 2>&1; then
+        warn "Removing VM $VMID and its disks"
+        qm stop "$VMID" --skiplock >/dev/null 2>&1
+        qm destroy "$VMID" --purge >/dev/null 2>&1
+        if qm config "$VMID" >/dev/null 2>&1; then
+            warn "VM $VMID still exists - remove it manually: qm destroy $VMID --purge"
+        else
+            warn "VM $VMID removed."
+        fi
+    fi
+    if [[ $KEEP_ON_FAILURE == 1 ]]; then
+        warn "KEEP_ON_FAILURE=1 - keeping $WORKDIR"
+    else
+        rm -rf "$WORKDIR"
+        warn "Removed $WORKDIR"
+    fi
+}
+trap cleanup EXIT
 
 # ask "prompt" [default] -> sets REPLY; Enter accepts the default
 ask() {
@@ -345,7 +379,6 @@ log "Image: $GNS3_VM_URL"
 
 ### ------------------------------- DOWNLOAD --------------------------------
 
-WORKDIR="${WORKDIR:-/var/tmp/gns3-deploy}"
 mkdir -p "$WORKDIR"
 chmod 700 "$WORKDIR"
 
@@ -493,12 +526,6 @@ qm set "$VMID" --boot order=scsi0
 
 log "Starting VM $VMID"
 qm start "$VMID"
-
-cleanup() {
-    rc=$?
-    if (( rc == 0 )); then rm -rf "$WORKDIR"; fi
-}
-trap cleanup EXIT
 
 mac=$(qm config "$VMID" | awk -F'[=,]' '/^net0:/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/) print $i }')
 
