@@ -1,16 +1,19 @@
 # proxmox-gns3-deploy
 
-Deploy the official GNS3 VM (KVM image) onto Proxmox VE in one script.
+Interactive installer that deploys the official GNS3 VM (KVM image) onto Proxmox VE in
+one pass.
 
-`deploy-gns3-proxmox.sh` downloads the current `GNS3.VM.KVM.<version>` image from the
-[GNS3 GitHub releases](https://github.com/GNS3/gns3-gui/releases), imports its two
-qcow2 disks into a new Proxmox VM (`scsi0` = OS, `scsi1` = data), and boots it.
+`deploy-gns3-proxmox.sh` asks you every setting up front — VM ID, name, storage pool,
+bridge, VLAN, CPU, RAM, data-disk size and GNS3 release — validates each answer before
+moving on, shows a summary, and only then downloads the image, imports its two qcow2
+disks into a new Proxmox VM (`scsi0` = OS, `scsi1` = data) and boots it.
 
 ## Requirements
 
-- Proxmox VE 7 or 8, run as root on the PVE host
-- `curl`, `sha256sum` (plus `unzip`, or `xz-utils` for 3.1+ `.tar.xz` archives)
-- An image-capable storage pool: LVM-thin, ZFS, directory, NFS, Ceph
+- Proxmox VE 7 or 8, run as root on the PVE host, from an interactive terminal
+  (`ssh -t root@host` if you are remote)
+- `curl`, `sha256sum`, `python3` (plus `unzip`, or `xz-utils` for 3.1+ `.tar.xz` archives)
+- At least one online storage pool with content type `images`
 - Nested virtualization enabled if GNS3 nodes will themselves be QEMU/KVM VMs
   (see [Nested Virtualization](https://pve.proxmox.com/wiki/Nested_Virtualization))
 
@@ -21,32 +24,42 @@ wget https://raw.githubusercontent.com/bradleyshelley-cloud/proxmox-gns3-deploy/
 bash deploy-gns3-proxmox.sh
 ```
 
-All settings sit in the CONFIG block at the top and can be overridden by environment
-variables:
+## The wizard
+
+Answers are checked before the script continues, so an invalid value is refused and the
+same question is asked again:
+
+| Prompt | Validation | Default |
+|---|---|---|
+| VM ID | integer ≥ 100, must not already exist | `qm nextid` |
+| VM name | letters/digits/`.`/`-`, must be unique | `gns3` |
+| Storage pool | picked from online pools with `images` content | first |
+| Bridge | picked from bridges on this host | first |
+| VLAN tag | 1–4094, or blank for untagged | blank |
+| CPU cores | 1 … host cores | 4 |
+| RAM (MiB) | 512 … host RAM | 8192 |
+| Data disk (scsi1) | whole number of GiB; `0` keeps shipped size | 0 |
+| GNS3 release | latest 8 stable releases that ship a KVM image (or a manual tag/URL) | newest |
+
+After the last answer a summary is printed and you must confirm (`y`) before anything is
+created. Answering anything else cancels with nothing changed.
+
+## Non-interactive overrides
+
+Every prompt has a default that can still be preset through the environment, e.g.:
 
 ```bash
-STORAGE=local-zfs VMID=2025 CORES=8 MEMORY=16384 \
+VMID=2025 STORAGE=local-zfs CORES=8 MEMORY=16384 \
   BRIDGE=vmbr0 VLAN=102 DISK2_SIZE=200 bash deploy-gns3-proxmox.sh
 ```
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `VMID` | `2021` | New VM ID (must not exist) |
-| `VM_NAME` | `gns3` | VM name |
-| `STORAGE` | `local-lvm` | Target storage for both disks |
-| `BRIDGE` | `vmbr0` | Host bridge for the management NIC |
-| `VLAN` | _(empty)_ | Optional 802.1Q tag |
-| `CORES` | `4` | CPU cores |
-| `MEMORY` | `8192` | RAM in MiB |
-| `DISK2_SIZE` | `0` | GiB to grow the data disk to; 0 = leave as shipped |
-| `GNS3_VERSION` | _(latest)_ | Pin a release tag, e.g. `3.0.5` |
-| `GNS3_VM_URL` | _(auto)_ | Direct URL to a `GNS3.VM.KVM.*.zip` / `.tar.xz` |
-| `WORKDIR` | `/var/tmp/gns3-deploy` | Download/extract directory (cleaned up on success) |
+Those values are only offered as defaults — the prompts still appear and you can accept
+or change them.
 
 ## After it boots
 
 1. Open the VM console in the Proxmox UI. On first boot the GNS3 VM menu asks DHCP vs
-   static and prints the address and Web UI URL.
+   static IP and prints the address and Web UI URL.
 2. Default credentials — change both:
    - SSH / console: `gns3` / `gns3` (`sudo passwd gns3`)
    - GNS3 Web UI 3.x: `admin` / `admin` at `http://<VM-IP>/`
@@ -58,19 +71,17 @@ The script prints the VM's `net0` MAC address for matching a DHCP lease. The dat
 (`scsi1`) holds GNS3 images and projects; grow it with `DISK2_SIZE` and then expand
 the filesystem inside the guest.
 
-## What the script does
+## What the script does after you confirm
 
-1. Preflight: root, `qm`/`pvesm` present, VMID unused, storage exists, nested-virt warning
-2. Resolves the newest (or pinned) `GNS3.VM.KVM` asset via the GitHub API
-3. Downloads it, verifies SHA-256 if the release ships a `.sha256` file
-4. Extracts and locates `*disk001*.qcow2` and `*disk002*.qcow2`
-5. `qm create` with `virtio-scsi-single`, `--cpu host`, `--ostype l26`, `--onboot 1`
-6. Imports both disks to `scsi0` / `scsi1` (falls back to the old `unusedN` import on older `qm`)
-7. `qm disk rescan`, optional resize, boot order `scsi0`, `qm start`
+1. Resolves the chosen `GNS3.VM.KVM` asset (and its `.sha256` when published)
+2. Downloads it (~1.2 GB, cached in `/var/tmp/gns3-deploy` and re-used on retry) and
+   verifies SHA-256
+3. Extracts and locates `*disk001*.qcow2` and `*disk002*.qcow2`
+4. `qm create` with `virtio-scsi-single`, `--cpu host`, `--ostype l26`, `--onboot 1`
+5. Imports both disks to `scsi0` / `scsi1` (falls back to the old `unusedN` import on older `qm`)
+6. `qm disk rescan`, optional resize, boot order `scsi0`, `qm start`
 
 ## Notes
 
-- The image is ~1.2 GB; the download is cached in `WORKDIR` and re-used on retry.
-- No checksum is mandatory: missing `.sha256` assets only produce a warning.
-- The script is idempotent up to the VMID check — once the VM exists it refuses to
-  continue rather than overwriting it.
+- No checksum is mandatory: a missing `.sha256` asset only produces a warning.
+- The script refuses to touch an existing VM ID, so re-running it can never overwrite a VM.
