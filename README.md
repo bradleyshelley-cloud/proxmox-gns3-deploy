@@ -19,7 +19,8 @@ files for inspection.
 - Proxmox VE 7 or 8, run as root on the PVE host, from an interactive terminal
   (`ssh -t root@host` if you are remote)
 - `curl`, `sha256sum`, `python3` (plus `unzip`, or `xz-utils` for 3.1+ `.tar.xz` archives)
-- `sshpass` for the static-IP option (installed automatically if missing)
+- For the static-IP option: the `nbd` kernel module and `qemu-nbd` (from `qemu-utils`,
+  installed automatically if missing)
 - At least one online storage pool with content type `images`
 - Nested virtualization enabled if GNS3 nodes will themselves be QEMU/KVM VMs
   (see [Nested Virtualization](https://pve.proxmox.com/wiki/Nested_Virtualization))
@@ -57,25 +58,22 @@ created. Answering anything else cancels with nothing changed.
 **DHCP (default)** — nothing is written into the guest; the GNS3 VM picks up an address
 from your network and shows it on its console.
 
-**Static IPv4** — after the VM first boots, the script applies the address inside the
-guest:
+**Static IPv4** — the address is written into the OS disk **before the VM is imported**,
+so the VM boots straight onto the static address and never needs DHCP (no SSH, no guest
+agent, no network access at all):
 
-1. Waits up to ~2 minutes for the VM's temporary (DHCP) address — from the QEMU guest
-   agent if available, otherwise the host ARP/neighbour table for the VM's MAC.
-2. Opens an SSH session to the GNS3 VM (`gns3`/`gns3` by default, override with
-   `VM_USER` / `VM_PASS`).
-3. Writes `/etc/netplan/99-gns3-proxmox-static.yaml` (DHCP disabled, the address/prefix,
-   default route and any DNS servers) and runs `netplan apply`.
-4. Verifies the VM answers on the new address and reports the result.
+1. The script attaches `disk001` (the OS image) to a free `/dev/nbdX` with `qemu-nbd`.
+2. Mounts the root filesystem (plain partition, or LVM volume if the image uses LVM).
+3. Writes `/etc/netplan/90_gns3vm_static_netcfg.yaml` — the same file the GNS3 VM's own
+   *Network* console menu edits. It sets `eth0: dhcp4: no`, the address/prefix, the
+   default route and any DNS servers. The file sorts after the image's default
+   `80_gns3vm_default_netcfg.yaml` (`dhcp4: yes` for eth0), so it wins.
+4. Uses `routes:` syntax on Ubuntu 22.04+ and `gateway4:` on older releases.
+5. Unmounts, disconnects `qemu-nbd` and continues with the normal import/boot.
 
-This step needs the VM to be reachable over SSH on its temporary address at least once,
-which means the bridge/VLAN must have a working DHCP server. **If there is no DHCP at
-all**, the script cannot get in over SSH — it says so and you finish the job from the
-Proxmox console (the GNS3 VM menu has a Network option; or edit the netplan file as
-`gns3` and run `sudo netplan apply`).
-
-Tries the modern `routes:` netplan syntax first and falls back to `gateway4:` for older
-netplan releases.
+If the image can't be patched (no `nbd` module, no `/etc/netplan` found, mount fails)
+the script stops with an explanatory error and rolls back rather than booting a VM with
+the wrong address.
 
 ## Rollback on failure
 
@@ -108,8 +106,8 @@ or change them.
 
 ## After it boots
 
-1. Open the VM console in the Proxmox UI. On first boot the GNS3 VM menu asks DHCP vs
-   static IP and prints the address and Web UI URL.
+1. Open the VM console in the Proxmox UI. On first boot the GNS3 VM menu prints the
+   address and Web UI URL.
 2. Default credentials — change both:
    - SSH / console: `gns3` / `gns3` (`sudo passwd gns3`)
    - GNS3 Web UI 3.x: `admin` / `admin` at `http://<VM-IP>/`
@@ -128,10 +126,10 @@ the filesystem inside the guest.
 2. Downloads it (~1.2 GB, cached in `/var/tmp/gns3-deploy` and re-used on retry) and
    verifies SHA-256 when available
 3. Extracts and finds the two `*.qcow2` disks (filenames differ between releases)
-4. `qm create` with `virtio-scsi-single`, `--cpu host`, `--ostype l26`, `--onboot 1`
-5. Imports both disks to `scsi0` / `scsi1` (falls back to the old `unusedN` import on older `qm`)
-6. `qm disk rescan`, resize only if the target size is larger, boot order `scsi0`, `qm start`
-7. For static IPv4: waits for the VM, writes the netplan file over SSH, runs `netplan apply`, verifies
+4. For static IPv4: mounts the OS image via `qemu-nbd` and writes the netplan file
+5. `qm create` with `virtio-scsi-single`, `--cpu host`, `--ostype l26`, `--onboot 1`
+6. Imports both disks to `scsi0` / `scsi1` (falls back to the old `unusedN` import on older `qm`)
+7. `qm disk rescan`, resize only if the target size is larger, boot order `scsi0`, `qm start`
 
 ## Notes
 
